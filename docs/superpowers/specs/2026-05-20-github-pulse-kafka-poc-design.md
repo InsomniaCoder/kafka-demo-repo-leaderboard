@@ -101,10 +101,12 @@ These can be edited in `config.yaml` without changing code.
 
 Responsibilities:
 - Poll `GET /repos/{owner}/{repo}/events` for every configured repo on a ticker (default 60s)
-- Track last seen event ID per repo in memory to avoid re-publishing duplicates
+- Deduplicate before publishing: load last seen event ID per repo from `producer_state` table in SQLite, filter out already-seen events, publish only new ones, then persist the new `last_event_id` back
 - Publish each event as a Kafka message: key = group, value = raw event JSON
 - On publish failure: retry with exponential backoff (3 attempts), then route to DLQ
 - Expose Prometheus metrics on `:2112/metrics`
+
+**Why persist deduplication state in SQLite (not memory):** An in-memory map is lost on restart, causing the producer to re-publish all recently seen events on every restart. Kafka should only receive genuinely new events — it is an ordered log, not a deduplication system.
 
 Key Prometheus metrics exposed:
 - `github_pulse_producer_events_published_total` (counter, labels: repo, group)
@@ -122,6 +124,7 @@ Responsibilities:
 
 SQLite schema:
 ```sql
+-- Written by the consumer: append-only event log
 CREATE TABLE events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     repo        TEXT NOT NULL,
@@ -131,6 +134,14 @@ CREATE TABLE events (
     payload     TEXT,       -- raw JSON blob
     created_at  DATETIME NOT NULL,
     ingested_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Written by the producer: one row per repo, updated after each poll cycle
+-- Survives restarts so the producer never re-publishes already-seen events
+CREATE TABLE producer_state (
+    repo          TEXT PRIMARY KEY,
+    last_event_id TEXT NOT NULL,
+    updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 ```
 
