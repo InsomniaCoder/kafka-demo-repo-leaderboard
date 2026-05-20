@@ -1,4 +1,20 @@
 services:
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    ports:
+      - "8090:8080"
+    environment:
+      # Point at your MSK cluster. The value is read from the MSK_BROKERS env var
+      # you already set when running the producer/consumer.
+      # kafka-ui does not need to be inside the same network as MSK —
+      # it connects outbound to the bootstrap servers just like your Go services do.
+      - KAFKA_CLUSTERS_0_NAME=github-pulse-msk
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=${MSK_BROKERS}
+      # If your MSK cluster uses SASL auth, uncomment and fill these:
+      # - KAFKA_CLUSTERS_0_PROPERTIES_SECURITY_PROTOCOL=SASL_SSL
+      # - KAFKA_CLUSTERS_0_PROPERTIES_SASL_MECHANISM=SCRAM-SHA-512
+      # - KAFKA_CLUSTERS_0_PROPERTIES_SASL_JAAS_CONFIG=org.apache.kafka.common.security.scram.ScramLoginModule required username="${MSK_SASL_USERNAME}" password="${MSK_SASL_PASSWORD}";
+
   prometheus:
     image: prom/prometheus:latest
     ports:
