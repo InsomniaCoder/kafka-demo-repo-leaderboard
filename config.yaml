@@ -1,0 +1,119 @@
+kafka:
+  # Bootstrap servers — the initial broker addresses the client connects to
+  # to discover the full cluster topology.
+  # MSK provides this as a "Bootstrap servers" string in the cluster console.
+  # Format: broker1:9092,broker2:9092,broker3:9092
+  # Port 9092 = plaintext, 9094 = TLS, 9096 = SASL_SSL (IAM auth)
+  # Can be overridden with env var by using ${MSK_BROKERS} here.
+  brokers: "${MSK_BROKERS}"
+
+  # SASL authentication — required when MSK is configured with IAM auth.
+  # Set sasl_enabled: true and fill sasl_username/sasl_password for SASL_SSL.
+  sasl_enabled: false
+  sasl_username: "${MSK_SASL_USERNAME}"
+  sasl_password: "${MSK_SASL_PASSWORD}"
+
+  producer:
+    # acks controls how many broker acknowledgements are required before
+    # a produce request is considered successful.
+    # "0" = fire and forget (can lose data)
+    # "1" = leader acknowledges (good balance)
+    # "all" = all in-sync replicas acknowledge (safest, use in production)
+    acks: "all"
+
+    # Retry failed produce requests this many times before routing to DLQ.
+    retries: 3
+
+    # Milliseconds to wait between retries.
+    retry_backoff_ms: 100
+
+    # Wait up to linger_ms before sending a batch, even if not full.
+    # Higher = better throughput, slightly more latency.
+    linger_ms: 5
+
+    # Maximum batch size in bytes per produce request.
+    batch_size: 16384
+
+    # Message compression. Options: none, gzip, snappy, lz4, zstd.
+    # snappy = fast compression, moderate ratio.
+    compression_type: "snappy"
+
+  consumer:
+    # All consumers sharing this group_id split the topic partitions between them.
+    # Experiment: run two consumer instances — watch partitions redistribute.
+    group_id: "github-pulse"
+
+    # Where to start consuming when no committed offset exists for this group.
+    # "earliest" = replay from the very first message (good for learning).
+    # "latest"   = start from now (skip history).
+    auto_offset_reset: "earliest"
+
+    # FALSE = we commit offsets manually after successful SQLite write.
+    # This gives at-least-once delivery: crash before commit = reprocessing on restart.
+    # TRUE would give at-most-once: commit on timer regardless of write success.
+    enable_auto_commit: false
+
+    # Heartbeat interval — consumer signals liveness to broker coordinator.
+    # Must be well below session_timeout_ms.
+    heartbeat_interval_ms: 3000
+
+    # If no heartbeat arrives within this window, broker declares consumer dead
+    # and triggers a partition rebalance.
+    session_timeout_ms: 30000
+
+    # Max time between two poll() calls before broker considers consumer stuck.
+    # Increase if your processing logic is slow.
+    max_poll_interval_ms: 300000
+
+    # Max records returned per poll() call.
+    max_poll_records: 500
+
+  topics:
+    main: "github.events"
+    dlq: "github.events.dlq"
+
+    # Partitions = unit of parallelism. 3 partitions = up to 3 parallel consumers.
+    # Cannot be reduced after creation without deleting the topic.
+    partitions: 3
+
+    # Replication factor = number of broker copies per partition.
+    # 3 = cluster survives one broker failure. Never go below 3 on MSK.
+    replication_factor: 3
+
+github:
+  # Optional GitHub personal access token.
+  # Without: 60 req/hour. With: 5000 req/hour.
+  # Create at github.com/settings/tokens (no scopes needed for public repos).
+  token: "${GITHUB_TOKEN}"
+
+  # Poll interval in seconds. GitHub recommends minimum 60s (X-Poll-Interval header).
+  poll_interval_seconds: 60
+
+  # Repo groups. Edit freely — no code changes needed.
+  groups:
+    cnc:
+      - kubernetes/kubernetes
+      - helm/helm
+      - prometheus/prometheus
+      - argoproj/argo-cd
+      - cilium/cilium
+      - istio/istio
+      - open-telemetry/opentelemetry-collector
+    ai:
+      - ollama/ollama
+      - ggerganov/llama.cpp
+      - vllm-project/vllm
+      - langchain-ai/langchain
+      - huggingface/transformers
+      - microsoft/autogen
+      - run-llama/llama_index
+
+api:
+  port: 8080
+  # HTML leaderboard auto-refresh interval in seconds.
+  refresh_interval_seconds: 30
+
+monitoring:
+  producer_metrics_port: 2112
+  consumer_metrics_port: 2113
+  api_metrics_port: 2114
