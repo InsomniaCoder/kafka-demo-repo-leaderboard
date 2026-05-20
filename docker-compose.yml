@@ -1,24 +1,65 @@
 services:
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft mode — no Zookeeper needed
+      CLUSTER_ID: "ySMD5yfSRUedyfqoemC_Qg"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      KAFKA_LISTENERS: "PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,EXTERNAL://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+          --topic github.events --partitions 2 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+          --topic github.events.dlq --partitions 1 --replication-factor 1
+        echo "Topics ready."
+    restart: "no"
+
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
     ports:
       - "8090:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
     environment:
-      # Point at your MSK cluster. The value is read from the MSK_BROKERS env var
-      # you already set when running the producer/consumer.
-      # kafka-ui does not need to be inside the same network as MSK —
-      # it connects outbound to the bootstrap servers just like your Go services do.
-      - KAFKA_CLUSTERS_0_NAME=github-pulse-msk
-      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=${MSK_BROKERS}
-      # If your MSK cluster uses SASL auth, uncomment and fill these:
-      # - KAFKA_CLUSTERS_0_PROPERTIES_SECURITY_PROTOCOL=SASL_SSL
-      # - KAFKA_CLUSTERS_0_PROPERTIES_SASL_MECHANISM=SCRAM-SHA-512
-      # - KAFKA_CLUSTERS_0_PROPERTIES_SASL_JAAS_CONFIG=org.apache.kafka.common.security.scram.ScramLoginModule required username="${MSK_SASL_USERNAME}" password="${MSK_SASL_PASSWORD}";
+      - KAFKA_CLUSTERS_0_NAME=github-pulse-local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:29092
 
   prometheus:
     image: prom/prometheus:latest
     ports:
       - "9090:9090"
+    extra_hosts:
+      # Allows Prometheus to scrape Go services running on the host.
+      # On Linux, host.docker.internal is not set automatically — this mapping adds it.
+      # On Mac/Windows Docker Desktop it is a no-op.
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
     command:

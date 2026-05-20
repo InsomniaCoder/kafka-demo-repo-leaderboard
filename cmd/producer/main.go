@@ -80,8 +80,11 @@ func pollRepo(cfg *config.Config, db *store.DB, gh *githubclient.Client, produce
 	metrics.ProducerNewEventsPerPoll.WithLabelValues(repo, group).Observe(float64(len(newEvents)))
 
 	if len(newEvents) == 0 {
+		log.Printf("poll %s: no new events", repo)
 		return
 	}
+
+	log.Printf("poll %s: %d new events", repo, len(newEvents))
 
 	ctx := context.Background()
 	var lastPublishedID string
@@ -93,7 +96,7 @@ func pollRepo(cfg *config.Config, db *store.DB, gh *githubclient.Client, produce
 			continue
 		}
 
-		if err := publishWithRetry(ctx, producer, []byte(group), value, repo, cfg.Kafka.Producer.Retries); err != nil {
+		if err := publishWithRetry(ctx, producer, []byte(group), value, repo, cfg.Kafka.Producer.Retries, cfg.Kafka.Producer.RetryBackoffMs); err != nil {
 			log.Printf("publish %s/%s after retries: %v — routing to DLQ", repo, event.ID, err)
 			metrics.ProducerDLQEvents.WithLabelValues(repo).Inc()
 			_ = producer.PublishToDLQ(ctx, []byte(group), value)
@@ -108,11 +111,12 @@ func pollRepo(cfg *config.Config, db *store.DB, gh *githubclient.Client, produce
 		if err := db.SetLastEventID(repo, lastPublishedID); err != nil {
 			log.Printf("set state %s: %v", repo, err)
 		}
+		log.Printf("published %s: last_id=%s", repo, lastPublishedID)
 	}
 }
 
-func publishWithRetry(ctx context.Context, producer *kafkaclient.Producer, key, value []byte, repo string, maxRetries int) error {
-	backoff := 100 * time.Millisecond
+func publishWithRetry(ctx context.Context, producer *kafkaclient.Producer, key, value []byte, repo string, maxRetries, backoffMs int) error {
+	backoff := time.Duration(backoffMs) * time.Millisecond
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		err := producer.Publish(ctx, key, value)
 		if err == nil {

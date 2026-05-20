@@ -15,6 +15,7 @@ import (
 type Message struct {
 	Key       []byte
 	Value     []byte
+	Topic     string
 	Partition int
 	Offset    int64
 }
@@ -32,14 +33,17 @@ func NewConsumer(cfg *config.KafkaConfig) *Consumer {
 	}
 
 	readerCfg := kafka.ReaderConfig{
-		Brokers:        cfg.BrokerList(),
-		Topic:          cfg.Topics.Main,
-		GroupID:        cfg.Consumer.GroupID,
-		MinBytes:       1,
-		MaxBytes:       10e6,
-		CommitInterval: 0, // manual commit only
-		StartOffset:    startOffset,
-		MaxWait:        500 * time.Millisecond,
+		Brokers:           cfg.BrokerList(),
+		Topic:             cfg.Topics.Main,
+		GroupID:           cfg.Consumer.GroupID,
+		MinBytes:          1,
+		MaxBytes:          10e6,
+		CommitInterval:    0, // manual commit only
+		StartOffset:       startOffset,
+		MaxWait:           500 * time.Millisecond,
+		HeartbeatInterval: time.Duration(cfg.Consumer.HeartbeatIntervalMs) * time.Millisecond,
+		SessionTimeout:    time.Duration(cfg.Consumer.SessionTimeoutMs) * time.Millisecond,
+		// Note: max_poll_interval_ms and max_poll_records are not exposed by kafka-go's Reader.
 	}
 
 	if cfg.SASLEnabled {
@@ -49,7 +53,6 @@ func NewConsumer(cfg *config.KafkaConfig) *Consumer {
 	return &Consumer{reader: kafka.NewReader(readerCfg)}
 }
 
-// buildDialer returns a *kafka.Dialer configured for SCRAM-SHA-512 SASL.
 func buildDialer(cfg *config.KafkaConfig) *kafka.Dialer {
 	mechanism, err := scram.Mechanism(scram.SHA512, cfg.SASLUsername, cfg.SASLPassword)
 	if err != nil {
@@ -71,6 +74,7 @@ func (c *Consumer) FetchMessage(ctx context.Context) (Message, error) {
 	return Message{
 		Key:       msg.Key,
 		Value:     msg.Value,
+		Topic:     msg.Topic,
 		Partition: msg.Partition,
 		Offset:    msg.Offset,
 	}, nil
@@ -79,6 +83,7 @@ func (c *Consumer) FetchMessage(ctx context.Context) (Message, error) {
 // CommitMessage commits the offset for the supplied message.
 func (c *Consumer) CommitMessage(ctx context.Context, msg Message) error {
 	return c.reader.CommitMessages(ctx, kafka.Message{
+		Topic:     msg.Topic,
 		Partition: msg.Partition,
 		Offset:    msg.Offset,
 	})

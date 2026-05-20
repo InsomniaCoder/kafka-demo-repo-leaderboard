@@ -26,7 +26,6 @@ func NewProducer(cfg *config.KafkaConfig) *Producer {
 	}
 }
 
-// newWriter builds a kafka.Writer for a specific topic.
 func newWriter(cfg *config.KafkaConfig, topic string, transport *kafka.Transport) *kafka.Writer {
 	var acks kafka.RequiredAcks
 	switch cfg.Producer.Acks {
@@ -38,15 +37,30 @@ func newWriter(cfg *config.KafkaConfig, topic string, transport *kafka.Transport
 		acks = kafka.RequireAll
 	}
 
+	var compression kafka.Compression
+	switch cfg.Producer.CompressionType {
+	case "gzip":
+		compression = kafka.Gzip
+	case "lz4":
+		compression = kafka.Lz4
+	case "zstd":
+		compression = kafka.Zstd
+	case "none", "":
+		compression = kafka.Compression(0)
+	default:
+		compression = kafka.Snappy
+	}
+
 	w := &kafka.Writer{
-		Addr:         kafka.TCP(cfg.BrokerList()...),
-		Topic:        topic,
-		Balancer:     &kafka.Hash{},
-		RequiredAcks: acks,
-		MaxAttempts:  cfg.Producer.Retries + 1,
-		BatchTimeout: time.Duration(cfg.Producer.LingerMs) * time.Millisecond,
-		BatchSize:    cfg.Producer.BatchSize,
-		Compression:  kafka.Snappy,
+		Addr:                   kafka.TCP(cfg.BrokerList()...),
+		Topic:                  topic,
+		Balancer:               &kafka.Hash{},
+		RequiredAcks:           acks,
+		MaxAttempts:            cfg.Producer.Retries + 1,
+		BatchTimeout:           time.Duration(cfg.Producer.LingerMs) * time.Millisecond,
+		BatchSize:              cfg.Producer.BatchSize,
+		Compression:            compression,
+		AllowAutoTopicCreation: true,
 	}
 
 	if transport != nil {
@@ -56,8 +70,7 @@ func newWriter(cfg *config.KafkaConfig, topic string, transport *kafka.Transport
 	return w
 }
 
-// buildTransport returns a *kafka.Transport configured for SASL when enabled,
-// or nil when SASL is disabled (the writer then uses its default transport).
+// buildTransport returns a *kafka.Transport for SASL/SCRAM when enabled, or nil for plaintext.
 func buildTransport(cfg *config.KafkaConfig) *kafka.Transport {
 	if !cfg.SASLEnabled {
 		return nil
@@ -65,13 +78,10 @@ func buildTransport(cfg *config.KafkaConfig) *kafka.Transport {
 
 	mechanism, err := scram.Mechanism(scram.SHA512, cfg.SASLUsername, cfg.SASLPassword)
 	if err != nil {
-		// Mechanism only errors on invalid algorithm selection; SHA512 is always valid.
 		panic("kafkaclient: failed to create SCRAM mechanism: " + err.Error())
 	}
 
-	return &kafka.Transport{
-		SASL: mechanism,
-	}
+	return &kafka.Transport{SASL: mechanism}
 }
 
 // Publish writes a single message to the main topic.

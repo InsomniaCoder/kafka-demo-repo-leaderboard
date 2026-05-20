@@ -60,11 +60,6 @@ var (
 		Help: "Total successful manual offset commits.",
 	}, []string{"partition"})
 
-	ConsumerRebalances = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "github_pulse_consumer_rebalances_total",
-		Help: "Total consumer group rebalances.",
-	})
-
 	ConsumerBatchDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "github_pulse_consumer_batch_process_duration_seconds",
 		Help:    "Time to process a batch of messages.",
@@ -102,7 +97,6 @@ func RegisterAll() {
 		ConsumerProcessingErrors,
 		ConsumerLag,
 		ConsumerOffsetCommits,
-		ConsumerRebalances,
 		ConsumerBatchDuration,
 		APIRequests,
 		APIRequestDuration,

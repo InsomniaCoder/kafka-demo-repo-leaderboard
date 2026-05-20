@@ -81,6 +81,17 @@
     },
     {
       "id": 8,
+      "title": "Offset Commits (rate)",
+      "type": "stat",
+      "gridPos": {"x": 18, "y": 16, "w": 6, "h": 4},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "rate(github_pulse_consumer_offset_commits_total[5m])",
+        "legendFormat": "partition={{partition}}"
+      }]
+    },
+    {
+      "id": 9,
       "title": "GitHub Poll Duration (p95)",
       "type": "timeseries",
       "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
@@ -91,68 +102,15 @@
       }]
     },
     {
-      "id": 9,
-      "title": "MSK Consumer Lag (CloudWatch)",
+      "id": 10,
+      "title": "API Request Duration (p95)",
       "type": "timeseries",
-      "description": "Requires MSK consumer group monitoring enabled. Set ConsumerGroup=github-pulse, Topic=github.events.",
       "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
       "targets": [{
-        "datasource": "CloudWatch",
-        "dimensions": {
-          "ConsumerGroup": "github-pulse",
-          "Topic": "github.events"
-        },
-        "expression": "",
-        "matchExact": false,
-        "metricName": "OffsetLag",
-        "namespace": "AWS/Kafka",
-        "period": "60",
-        "refId": "A",
-        "region": "default",
-        "statistics": ["Maximum"]
+        "datasource": "Prometheus",
+        "expr": "histogram_quantile(0.95, rate(github_pulse_api_request_duration_seconds_bucket[5m]))",
+        "legendFormat": "p95 {{endpoint}}"
       }]
-    },
-    {
-      "id": 10,
-      "title": "MSK Broker Health",
-      "type": "timeseries",
-      "description": "ActiveControllerCount should be 1. UnderReplicatedPartitions and OfflinePartitionsCount should be 0.",
-      "gridPos": {"x": 0, "y": 28, "w": 24, "h": 8},
-      "targets": [
-        {
-          "datasource": "CloudWatch",
-          "dimensions": {},
-          "metricName": "ActiveControllerCount",
-          "namespace": "AWS/Kafka",
-          "period": "60",
-          "refId": "A",
-          "region": "default",
-          "statistics": ["Maximum"],
-          "legendFormat": "ActiveControllerCount"
-        },
-        {
-          "datasource": "CloudWatch",
-          "dimensions": {},
-          "metricName": "UnderReplicatedPartitions",
-          "namespace": "AWS/Kafka",
-          "period": "60",
-          "refId": "B",
-          "region": "default",
-          "statistics": ["Maximum"],
-          "legendFormat": "UnderReplicatedPartitions"
-        },
-        {
-          "datasource": "CloudWatch",
-          "dimensions": {},
-          "metricName": "OfflinePartitionsCount",
-          "namespace": "AWS/Kafka",
-          "period": "60",
-          "refId": "C",
-          "region": "default",
-          "statistics": ["Maximum"],
-          "legendFormat": "OfflinePartitionsCount"
-        }
-      ]
     }
   ]
 }

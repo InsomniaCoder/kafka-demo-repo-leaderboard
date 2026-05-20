@@ -19,66 +19,224 @@ import (
 
 var dashboardTmpl = template.Must(template.New("dash").Funcs(template.FuncMap{
 	"add": func(a, b int) int { return a + b },
+	"json": func(v any) template.JS {
+		b, _ := json.Marshal(v)
+		return template.JS(b)
+	},
 }).Parse(`<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="refresh" content="{{.RefreshSeconds}}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GitHub Pulse</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
   <style>
-    body { font-family: monospace; max-width: 900px; margin: 40px auto; padding: 0 20px; background: #0d1117; color: #c9d1d9; }
-    h1 { color: #58a6ff; }
-    .controls { margin: 16px 0; }
-    select { background: #161b22; color: #c9d1d9; border: 1px solid #30363d; padding: 4px 8px; border-radius: 4px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 16px; }
-    th { text-align: left; color: #8b949e; border-bottom: 1px solid #30363d; padding: 8px 4px; }
-    td { padding: 8px 4px; border-bottom: 1px solid #21262d; }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      background: #0d1117;
+      color: #c9d1d9;
+      padding: 32px 24px;
+    }
+
+    .page { max-width: 1100px; margin: 0 auto; }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 24px;
+    }
+    .header h1 { font-size: 22px; color: #58a6ff; font-weight: 600; }
+    .header .subtitle { font-size: 12px; color: #8b949e; margin-top: 2px; }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+    }
+    .control-group { display: flex; align-items: center; gap: 8px; }
+    .control-group label { color: #8b949e; font-size: 13px; }
+    select, button {
+      background: #161b22;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    select:hover, button:hover { border-color: #58a6ff; }
+    button { color: #58a6ff; }
+
+    .section-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #8b949e;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 12px;
+    }
+
+    .table-wrap { overflow-x: auto; margin-bottom: 40px; }
+    table { width: 100%; border-collapse: collapse; }
+    th {
+      text-align: right;
+      color: #8b949e;
+      font-weight: 500;
+      font-size: 12px;
+      border-bottom: 1px solid #30363d;
+      padding: 8px 12px;
+      white-space: nowrap;
+    }
+    th:first-child { text-align: left; }
+    td {
+      padding: 9px 12px;
+      border-bottom: 1px solid #21262d;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    td:first-child { text-align: left; }
     tr:hover td { background: #161b22; }
-    .rank { color: #8b949e; width: 40px; }
-    .count { color: #58a6ff; text-align: right; }
-    .updated { color: #8b949e; font-size: 0.85em; margin-top: 24px; }
+    .repo-name { font-family: "SFMono-Regular", Consolas, monospace; font-size: 13px; }
+    .zero { color: #484f58; }
+    .num { color: #c9d1d9; }
+    .num-highlight { color: #58a6ff; font-weight: 600; }
+
+    .chart-controls {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .chart-wrap {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 20px;
+    }
+
+    .footer { margin-top: 32px; font-size: 12px; color: #484f58; }
   </style>
 </head>
 <body>
-  <h1>GitHub Pulse</h1>
+<div class="page">
+
+  <div class="header">
+    <div>
+      <h1>GitHub Pulse</h1>
+      <div class="subtitle">GitHub activity across CNCF and AI repos</div>
+    </div>
+    <form method="get" id="main-form">
+      <input type="hidden" name="rank_by" value="{{.RankBy}}">
+      <input type="hidden" name="group" value="{{.Group}}">
+      <button type="submit">↻ Refresh</button>
+    </form>
+  </div>
+
   <div class="controls">
-    <form method="get">
-      Group: <select name="group" onchange="this.form.submit()">
-        <option value="all"{{if eq .Group "all"}} selected{{end}}>All</option>
+    <div class="control-group">
+      <label for="group">Group</label>
+      <select id="group" name="group" form="main-form" onchange="document.getElementById('main-form').submit()">
+        <option value="all"{{if eq .Group "all"}} selected{{end}}>All repos</option>
         <option value="cnc"{{if eq .Group "cnc"}} selected{{end}}>CNCF / Kubernetes</option>
         <option value="ai"{{if eq .Group "ai"}} selected{{end}}>AI / LLM</option>
       </select>
-      &nbsp;
-      Rank by: <select name="rank_by" onchange="this.form.submit()">
+    </div>
+  </div>
+
+  <div class="section-title">All metrics</div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>★ Stars</th>
+          <th>⑂ Forks</th>
+          <th>⤴ PRs</th>
+          <th>💬 Comments</th>
+          <th>∑ Activity</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Summary}}
+        <tr>
+          <td class="repo-name">{{.Repo}}</td>
+          <td class="{{if eq .Stars 0}}zero{{else}}num{{end}}">{{if eq .Stars 0}}—{{else}}{{.Stars}}{{end}}</td>
+          <td class="{{if eq .Forks 0}}zero{{else}}num{{end}}">{{if eq .Forks 0}}—{{else}}{{.Forks}}{{end}}</td>
+          <td class="{{if eq .PRs 0}}zero{{else}}num{{end}}">{{if eq .PRs 0}}—{{else}}{{.PRs}}{{end}}</td>
+          <td class="{{if eq .Comments 0}}zero{{else}}num{{end}}">{{if eq .Comments 0}}—{{else}}{{.Comments}}{{end}}</td>
+          <td class="num-highlight">{{.Activity}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="chart-controls">
+    <div class="section-title" style="margin-bottom:0">Chart</div>
+    <div class="control-group">
+      <label for="rank_by">Metric</label>
+      <select id="rank_by" name="rank_by" form="main-form" onchange="document.getElementById('main-form').submit()">
         <option value="activity"{{if eq .RankBy "activity"}} selected{{end}}>Total Activity</option>
-        <option value="stars"{{if eq .RankBy "stars"}} selected{{end}}>Stars (WatchEvent)</option>
+        <option value="stars"{{if eq .RankBy "stars"}} selected{{end}}>Stars</option>
         <option value="forks"{{if eq .RankBy "forks"}} selected{{end}}>Forks</option>
         <option value="prs"{{if eq .RankBy "prs"}} selected{{end}}>Pull Requests</option>
-        <option value="releases"{{if eq .RankBy "releases"}} selected{{end}}>Releases</option>
         <option value="comments"{{if eq .RankBy "comments"}} selected{{end}}>Comments</option>
+        <option value="releases"{{if eq .RankBy "releases"}} selected{{end}}>Releases</option>
       </select>
-    </form>
+    </div>
   </div>
-  <table>
-    <tr><th class="rank">#</th><th>Repository</th><th class="count">Count</th></tr>
-    {{range $i, $r := .Rows}}
-    <tr>
-      <td class="rank">{{add $i 1}}</td>
-      <td>{{$r.Repo}}</td>
-      <td class="count">{{$r.Count}}</td>
-    </tr>
-    {{end}}
-  </table>
-  <p class="updated">Updated: {{.UpdatedAt}} &mdash; refreshes every {{.RefreshSeconds}}s</p>
+
+  <div class="chart-wrap">
+    <canvas id="chart"></canvas>
+  </div>
+
+  <div class="footer">Updated {{.UpdatedAt}}</div>
+
+</div>
+<script>
+(function() {
+  var rows  = {{json .ChartRows}};
+  var group = {{json .Group}};
+  var colorMap = { cnc: "#58a6ff", ai: "#3fb950" };
+  var color = colorMap[group] || "#a371f7";
+
+  var labels = rows ? rows.map(function(r){ return r.Repo; }) : [];
+  var data   = rows ? rows.map(function(r){ return r.Count; }) : [];
+
+  new Chart(document.getElementById("chart"), {
+    type: "bar",
+    data: {
+      labels: labels,
+      datasets: [{ data: data, backgroundColor: color, borderRadius: 4, borderSkipped: false }]
+    },
+    options: {
+      indexAxis: "y",
+      responsive: true,
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: function(c){ return " " + c.parsed.x; } } } },
+      scales: {
+        x: { grid: { color: "#21262d" }, ticks: { color: "#8b949e" } },
+        y: { grid: { display: false }, ticks: { color: "#c9d1d9", font: { family: "monospace", size: 12 } } }
+      }
+    }
+  });
+})();
+</script>
 </body>
 </html>`))
 
 type templateData struct {
-	Group          string
-	RankBy         string
-	Rows           []store.LeaderboardRow
-	RefreshSeconds int
-	UpdatedAt      string
+	Group     string
+	RankBy    string
+	Summary   []store.SummaryRow
+	ChartRows []store.LeaderboardRow
+	UpdatedAt string
 }
 
 func main() {
@@ -151,21 +309,27 @@ func main() {
 		timer := prometheus.NewTimer(metrics.APIRequestDuration.WithLabelValues("/"))
 		defer timer.ObserveDuration()
 
-		rows, err := db.QueryLeaderboard(group, rankBy)
+		summary, err := db.QueryAllMetrics(group)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			metrics.APIRequests.WithLabelValues("/", "500").Inc()
+			return
+		}
+
+		chartRows, err := db.QueryLeaderboard(group, rankBy)
 		statusCode := http.StatusOK
 		if err != nil {
-			statusCode = http.StatusInternalServerError
-			http.Error(w, err.Error(), statusCode)
-			metrics.APIRequests.WithLabelValues("/", strconv.Itoa(statusCode)).Inc()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			metrics.APIRequests.WithLabelValues("/", "500").Inc()
 			return
 		}
 
 		data := templateData{
-			Group:          group,
-			RankBy:         rankBy,
-			Rows:           rows,
-			RefreshSeconds: cfg.API.RefreshIntervalSeconds,
-			UpdatedAt:      time.Now().Format(time.RFC3339),
+			Group:     group,
+			RankBy:    rankBy,
+			Summary:   summary,
+			ChartRows: chartRows,
+			UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
 		}
 		w.Header().Set("Content-Type", "text/html")
 		if err := dashboardTmpl.Execute(w, data); err != nil {

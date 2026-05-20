@@ -59,7 +59,9 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				metrics.ConsumerLag.WithLabelValues("all").Set(float64(consumer.Lag()))
+				lag := consumer.Lag()
+				metrics.ConsumerLag.WithLabelValues("all").Set(float64(lag))
+				log.Printf("consumer lag=%d", lag)
 			}
 		}
 	}()
@@ -77,7 +79,7 @@ func main() {
 		}
 
 		start := time.Now()
-		if err := processMessage(db, consumer, ctx, msg); err != nil {
+		if err := processMessage(ctx, db, consumer, msg); err != nil {
 			log.Printf("process message: %v", err)
 			metrics.ConsumerProcessingErrors.Inc()
 		}
@@ -85,7 +87,7 @@ func main() {
 	}
 }
 
-func processMessage(db *store.DB, consumer *kafkaclient.Consumer, ctx context.Context, msg kafkaclient.Message) error {
+func processMessage(ctx context.Context, db *store.DB, consumer *kafkaclient.Consumer, msg kafkaclient.Message) error {
 	var event githubclient.GitHubEvent
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
 		return err
@@ -118,5 +120,8 @@ func processMessage(db *store.DB, consumer *kafkaclient.Consumer, ctx context.Co
 	}
 
 	metrics.ConsumerOffsetCommits.WithLabelValues(consumer.PartitionString(msg)).Inc()
+	log.Printf("consumed %s [%s] type=%s actor=%s partition=%s offset=%d",
+		repo, group, event.Type, event.Actor.Login,
+		consumer.PartitionString(msg), msg.Offset)
 	return nil
 }

@@ -1,14 +1,13 @@
 kafka:
   # Bootstrap servers — the initial broker addresses the client connects to
   # to discover the full cluster topology.
-  # MSK provides this as a "Bootstrap servers" string in the cluster console.
-  # Format: broker1:9092,broker2:9092,broker3:9092
-  # Port 9092 = plaintext, 9094 = TLS, 9096 = SASL_SSL (IAM auth)
-  # Can be overridden with env var by using ${MSK_BROKERS} here.
-  brokers: "${MSK_BROKERS}"
+  # Format: broker1:port,broker2:port
+  # Running locally via docker compose: localhost:9092
+  brokers: "localhost:9092"
 
-  # SASL authentication — required when MSK is configured with IAM auth.
-  # Set sasl_enabled: true and fill sasl_username/sasl_password for SASL_SSL.
+  # SASL authentication.
+  # false = plaintext, no auth (correct for local Docker Kafka).
+  # Set to true and fill sasl_username/sasl_password for SASL/SCRAM-SHA-512.
   sasl_enabled: false
   sasl_username: "${MSK_SASL_USERNAME}"
   sasl_password: "${MSK_SASL_PASSWORD}"
@@ -72,13 +71,13 @@ kafka:
     main: "github.events"
     dlq: "github.events.dlq"
 
-    # Partitions = unit of parallelism. 3 partitions = up to 3 parallel consumers.
+    # Partitions = unit of parallelism. 2 partitions = up to 2 parallel consumers.
     # Cannot be reduced after creation without deleting the topic.
-    partitions: 3
+    partitions: 2
 
     # Replication factor = number of broker copies per partition.
-    # 3 = cluster survives one broker failure. Never go below 3 on MSK.
-    replication_factor: 3
+    # 1 = fine for local single-broker development.
+    replication_factor: 1
 
 github:
   # Optional GitHub personal access token.
@@ -109,7 +108,7 @@ github:
       - run-llama/llama_index
 
 api:
-  port: 8080
+  port: 8081
   # HTML leaderboard auto-refresh interval in seconds.
   refresh_interval_seconds: 30
 
