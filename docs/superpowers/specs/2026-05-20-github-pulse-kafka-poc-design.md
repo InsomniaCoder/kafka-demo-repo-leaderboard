@@ -7,7 +7,7 @@
 
 ## 1. Goal
 
-Build a real-time GitHub activity leaderboard called **GitHub Pulse** that uses Apache Kafka (local Docker + Amazon MSK-ready) as its event backbone. The primary goal is learning: every architectural decision, Kafka config value, and metric is documented so the project itself serves as a reference.
+Build a real-time GitHub activity leaderboard called **GitHub Pulse** that uses Amazon MSK (Managed Streaming for Apache Kafka) as its event backbone. The primary goal is learning: every architectural decision, Kafka config value, and metric is documented so the project itself serves as a reference.
 
 Two repo groups are tracked:
 - **CNCF / Kubernetes** (`cnc`)
@@ -24,8 +24,8 @@ GitHub Events API
   ┌─────────────┐
   │  Producer   │  cmd/producer  :2112/metrics
   └──────┬──────┘
-         │  Topic: github.events  (3 partitions, keyed by group)
-         │  Topic: github.events.dlq  (dead letter queue)
+         │  MSK Topic: github.events  (3 partitions, keyed by group)
+         │  MSK Topic: github.events.dlq  (dead letter queue)
          ▼
   ┌─────────────┐
   │  Consumer   │  cmd/consumer  :2113/metrics
@@ -45,21 +45,27 @@ GitHub Events API
   Browser (leaderboard HTML, 30s refresh)
 
   ┌───────────────────────────────────────┐
-  │  Docker Compose                       │
-  │  zookeeper, kafka                     │
-  │  kafka-jmx-exporter  :5556/metrics    │
-  │  prometheus  :9090                    │
-  │  grafana  :3000                       │
+  │  Docker Compose (app services only)   │
   │  producer, consumer, api              │
+  │  prometheus  :9090                    │
+  │  grafana     :3000                    │
+  └───────────────────────────────────────┘
+
+  ┌───────────────────────────────────────┐
+  │  Amazon MSK (external, managed)       │
+  │  Broker metrics → CloudWatch          │
+  │  Consumer lag  → CloudWatch           │
   └───────────────────────────────────────┘
 ```
 
-### Topic design
+### Topic Design
 
 | Topic | Partitions | Replication | Purpose |
 |---|---|---|---|
-| `github.events` | 3 | 1 (local) / 3 (MSK) | Main event stream |
-| `github.events.dlq` | 1 | 1 (local) / 3 (MSK) | Failed / unparseable events |
+| `github.events` | 3 | 3 | Main event stream |
+| `github.events.dlq` | 1 | 3 | Failed / unparseable events |
+
+**Replication factor 3** — standard for MSK. Each partition has 3 copies spread across availability zones. The cluster can lose one broker and remain fully operational.
 
 **Message key:** `cnc` or `ai` — ensures all events for the same group always land on the same partition. This guarantees ordering within a group and is a core Kafka concept to observe.
 
@@ -106,7 +112,7 @@ Responsibilities:
 - On publish failure: retry with exponential backoff (3 attempts), then route to DLQ
 - Expose Prometheus metrics on `:2112/metrics`
 
-**Why persist deduplication state in SQLite (not memory):** An in-memory map is lost on restart, causing the producer to re-publish all recently seen events on every restart. Kafka should only receive genuinely new events — it is an ordered log, not a deduplication system.
+**Why persist deduplication state in SQLite (not memory):** An in-memory map is lost on restart, causing the producer to re-publish all recently seen events. Kafka should only receive genuinely new events — it is an ordered log, not a deduplication system.
 
 Key Prometheus metrics exposed:
 - `github_pulse_producer_events_published_total` (counter, labels: repo, group)
@@ -184,80 +190,120 @@ Every Kafka setting is documented inline. The full annotated config:
 
 ```yaml
 kafka:
-  # Bootstrap servers — the initial broker(s) the client connects to.
-  # For local Docker: localhost:9092
-  # For MSK: your-cluster.kafka.region.amazonaws.com:9092 (plaintext)
-  #          or port 9094 (TLS) / 9096 (SASL_SSL)
-  brokers: "localhost:9092"
+  # Bootstrap servers — the initial broker addresses the client connects to
+  # to discover the full cluster topology.
+  # MSK provides this as a "Bootstrap servers" string in the cluster console.
+  # Format: broker1:9092,broker2:9092,broker3:9092
+  # Port 9092 = plaintext, 9094 = TLS, 9096 = SASL_SSL (IAM auth)
+  brokers: "your-msk-bootstrap-servers:9092"
 
-  # SASL authentication — required for MSK with IAM auth.
-  # Set to true and provide credentials when connecting to MSK.
+  # SASL authentication — required when MSK is configured with IAM auth (recommended).
+  # Set sasl_enabled: true and provide credentials when using SASL_SSL.
   sasl_enabled: false
   sasl_username: ""
   sasl_password: ""
 
   producer:
-    # acks controls durability of writes.
-    # "0" = fire and forget (fastest, can lose data)
-    # "1" = leader acknowledges (default, good balance)
-    # "all" = all in-sync replicas acknowledge (safest, slowest)
-    # Use "all" in production on MSK.
-    acks: "1"
+    # acks controls how many broker acknowledgements are required before
+    # a produce request is considered successful.
+    #
+    # "0" = fire and forget — producer does not wait for any ack.
+    #       Fastest, but messages can be lost if the broker crashes before writing.
+    #
+    # "1" = leader ack — the partition leader writes the message and responds.
+    #       Good balance for non-critical data. Risk: message lost if leader crashes
+    #       before followers replicate.
+    #
+    # "all" (or "-1") = all in-sync replicas (ISR) must acknowledge.
+    #       Safest — a message is not considered written until all ISR replicas
+    #       have it. Survives broker failure. Slightly higher latency.
+    #       Use "all" in production on MSK.
+    acks: "all"
 
     # How many times to retry a failed produce request before giving up.
-    # Retries are spaced with retry.backoff.ms.
+    # Retries happen automatically for transient errors (leader election, network blip).
+    # Retries are spaced with retry_backoff_ms.
     retries: 3
 
     # Milliseconds to wait before retrying a failed request.
     retry_backoff_ms: 100
 
-    # Maximum time (ms) to wait before sending a batch even if not full.
-    # Higher = better throughput, higher latency. Lower = lower latency, smaller batches.
+    # Maximum time (ms) to wait before sending a batch even if it is not full.
+    # Higher = better throughput at the cost of slightly higher latency.
+    # Lower = lower latency but smaller, less efficient batches.
+    # 5ms is a good default for low-volume producers like this one.
     linger_ms: 5
 
-    # Maximum size of a batch of messages sent together (bytes).
-    # Larger batches = better compression and throughput.
+    # Maximum size of a single batch of messages sent in one request (bytes).
+    # Larger batches = better compression ratio and higher throughput.
+    # If a single message exceeds this, it is sent immediately regardless.
     batch_size: 16384
 
-    # Enables message compression. Options: none, gzip, snappy, lz4, zstd.
-    # snappy is a good default — fast with reasonable compression ratio.
+    # Enables message compression on the producer side.
+    # The broker stores compressed data; the consumer decompresses transparently.
+    # Options: none, gzip, snappy, lz4, zstd
+    # snappy: fast compression/decompression, moderate ratio — good default.
+    # zstd: best compression ratio, slightly more CPU — good for high-volume topics.
     compression_type: "snappy"
 
   consumer:
-    # Consumer group ID. All consumers sharing the same group ID
-    # collaborate to consume a topic — each partition is assigned to
-    # exactly one consumer in the group. This is Kafka's horizontal scaling model.
+    # Consumer group ID. All consumers sharing the same group ID collaborate
+    # to consume a topic — each partition is assigned to exactly one consumer
+    # in the group at a time. This is Kafka's horizontal scaling model.
+    #
+    # Experiment: run two instances of cmd/consumer with the same group_id.
+    # You will see partitions redistribute (rebalance) automatically.
+    # Each instance then owns a subset of the 3 partitions.
     group_id: "github-pulse"
 
-    # What to do when a consumer joins a group and has no committed offset.
-    # "earliest" = start from the beginning of the topic (replay all history)
-    # "latest"   = start from now (skip historical messages)
-    # Use "earliest" while learning so you can replay events.
+    # What to do when a consumer joins a group and has no committed offset
+    # (i.e., first time this group_id has ever consumed this topic, or the
+    # offset was deleted due to retention expiry).
+    #
+    # "earliest" = start from the very first available message in the topic.
+    #              Use this while learning — lets you replay the full event history.
+    #
+    # "latest"   = start from the latest offset (skip historical messages).
+    #              Use in production when you only care about new events.
     auto_offset_reset: "earliest"
 
-    # Whether Kafka automatically commits offsets in the background.
-    # Set to FALSE — we commit manually after a successful SQLite write.
-    # This gives us at-least-once delivery: if the consumer crashes between
-    # consuming and writing, the message will be reprocessed on restart.
-    # If set to TRUE, you risk at-most-once: offset committed before write = data loss on crash.
+    # Whether Kafka automatically commits offsets in the background on a timer.
+    #
+    # Set to FALSE here — we commit manually after a successful SQLite write.
+    # This gives us at-least-once delivery semantics:
+    #   - If the consumer crashes after consuming but before writing to SQLite,
+    #     the offset has not been committed, so the message will be reprocessed
+    #     on restart. You may write the same event twice — handle with idempotency.
+    #
+    # If set to TRUE (auto commit):
+    #   - Offsets are committed on a timer regardless of whether processing succeeded.
+    #   - Risk: the offset is committed, process crashes before writing to SQLite
+    #     → that message is lost forever (at-most-once delivery).
+    #
+    # Rule of thumb: always use manual commit + idempotent consumers in production.
     enable_auto_commit: false
 
-    # How often (ms) the consumer sends a heartbeat to the broker
-    # to signal it is alive. If no heartbeat arrives within session.timeout.ms,
-    # the broker considers the consumer dead and triggers a rebalance.
+    # How often (ms) the consumer sends a heartbeat to the broker coordinator
+    # to signal it is still alive and part of the group.
+    # Must be significantly less than session_timeout_ms.
     heartbeat_interval_ms: 3000
 
-    # If the broker receives no heartbeat within this window, the consumer
-    # is considered dead. Must be > heartbeat_interval_ms.
+    # If the broker receives no heartbeat from a consumer within this window,
+    # it considers that consumer dead and triggers a group rebalance to
+    # redistribute its partitions to other consumers.
+    # Must be > heartbeat_interval_ms. Typical range: 10s–45s.
     session_timeout_ms: 30000
 
-    # Maximum time between poll() calls before the consumer is considered stuck.
-    # If your processing takes longer than this, increase it.
-    # Too low = unnecessary rebalances. Too high = slow failure detection.
+    # Maximum time allowed between two consecutive poll() calls.
+    # If your message processing takes longer than this (e.g., a slow SQLite write
+    # or an external API call), the broker assumes the consumer is stuck and
+    # triggers a rebalance even if heartbeats are still arriving.
+    # Too low = unnecessary rebalances. Too high = slow detection of truly stuck consumers.
     max_poll_interval_ms: 300000
 
     # Maximum number of records returned in a single poll() call.
-    # Lower = more frequent commits and lower memory use. Higher = better throughput.
+    # Lower = smaller memory footprint, more frequent offset commits.
+    # Higher = better throughput on high-volume topics.
     max_poll_records: 500
 
   topics:
@@ -265,26 +311,34 @@ kafka:
     dlq: "github.events.dlq"
 
     # Number of partitions for the main topic.
-    # Partitions = unit of parallelism in Kafka.
-    # 3 partitions means up to 3 consumers in a group can process in parallel.
-    # You cannot reduce partitions after creation without recreating the topic.
+    # Partitions are the unit of parallelism in Kafka:
+    #   - A topic with 3 partitions can be consumed by up to 3 consumers in parallel.
+    #   - Adding a 4th consumer would leave it idle (no partition to own).
+    #   - You can increase partitions later, but you cannot decrease them without
+    #     deleting and recreating the topic (which loses all data).
+    # Rule of thumb: set partitions to the maximum number of consumers you expect.
     partitions: 3
 
     # How many broker replicas hold a copy of each partition.
-    # 1 for local (only one broker). Use 3 for MSK (survives broker failure).
-    replication_factor: 1
+    # With replication_factor: 3 on a 3-broker MSK cluster, each partition has
+    # one leader (handles reads/writes) and two followers (replicate from leader).
+    # The cluster can lose one broker entirely and remain fully operational.
+    # Never set this lower than 3 in production on MSK.
+    replication_factor: 3
 
 github:
   # Personal access token. Without it: 60 requests/hour (unauthenticated).
-  # With it: 5000 requests/hour. Create at github.com/settings/tokens (no scopes needed for public repos).
+  # With it: 5000 requests/hour. Create at github.com/settings/tokens
+  # (no scopes needed — public repo access is unauthenticated by default).
   token: ""
 
   # How often (seconds) to poll the GitHub Events API per repo.
-  # GitHub's Events API only retains ~300 events per repo, so polling too slowly
-  # may cause you to miss events on very active repos.
+  # GitHub's Events API retains ~300 recent events per repo and sets a
+  # X-Poll-Interval response header (usually 60s) as the minimum recommended
+  # interval. Polling faster risks rate limiting.
   poll_interval_seconds: 60
 
-  # Repo groups. Add or remove repos here freely.
+  # Repo groups. Add or remove repos here freely — no code changes needed.
   groups:
     cnc:
       - kubernetes/kubernetes
@@ -318,61 +372,156 @@ monitoring:
 
 ## 6. Monitoring
 
-### 6.1 What Gets Monitored and Why
+Metrics come from two sources:
+- **Amazon MSK → CloudWatch** — broker-level health and throughput, managed by AWS
+- **Our Go services → Prometheus** — application-level producer, consumer, and API metrics
 
-#### Broker Health (via JMX Exporter → Prometheus)
+Grafana connects to **both** as separate datasources: CloudWatch (for MSK) and Prometheus (for app services).
 
-| Metric | What it means | Healthy value |
+---
+
+### 6.1 Amazon MSK CloudWatch Metrics
+
+MSK organizes CloudWatch metrics into monitoring tiers. You enable the tier per cluster in the MSK console under **Monitoring**. Higher tiers cost more but give finer-grained data.
+
+#### Tier 1: Default Monitoring (always on, no extra cost)
+
+These are available immediately with no configuration.
+
+| Metric name | Dimension | What it means | Healthy value |
+|---|---|---|---|
+| `ActiveControllerCount` | Cluster | Exactly one broker in the cluster acts as the controller at any time. The controller handles leader elections when brokers fail. If this is 0, no controller exists — the cluster cannot recover from failures. If > 1, there is a split-brain. | Must be exactly **1** |
+| `UnderReplicatedPartitions` | Cluster | Number of partitions where one or more replicas are lagging behind the leader. This means not all replicas have the latest data. Causes: a broker is down, too slow, or network issues. If a leader fails while partitions are under-replicated, data can be lost. | **0** |
+| `OfflinePartitionsCount` | Cluster | Number of partitions with no active leader. No reads or writes are possible for these partitions. Causes: all replicas for the partition are offline simultaneously. | **0** |
+| `BytesInPerSec` | Broker | Bytes received by the broker from producers per second. Useful for understanding overall ingest rate. | Non-zero when producing |
+| `BytesOutPerSec` | Broker | Bytes sent by the broker to consumers per second. | Non-zero when consuming |
+| `MessagesInPerSec` | Broker | Number of messages received per second. Complements BytesInPerSec — a spike here with flat BytesInPerSec means smaller messages. | Non-zero when producing |
+| `KafkaDataLogsDiskUsed` | Broker | Percentage of disk used for Kafka data logs. MSK does not auto-expand disk by default — if this hits 100%, the broker stops accepting writes. | Below **85%** |
+| `CpuUser` | Broker | Percentage of CPU used by Kafka broker process. Sustained high values mean the broker is saturated. | Below **60%** |
+| `CpuSystem` | Broker | Percentage of CPU used by the OS on the broker host. | Below **20%** |
+| `MemoryUsed` | Broker | Bytes of memory used on the broker host. | Below **85%** of total |
+
+#### Tier 2: Enhanced Broker-Level Monitoring (extra cost)
+
+Enable under MSK console → Monitoring → **Enhanced broker-level monitoring**.
+
+Adds per-topic breakdowns and thread pool metrics that are critical for diagnosing performance problems.
+
+| Metric name | Dimension | What it means | Healthy value |
+|---|---|---|---|
+| `BytesInPerSec` | Broker + Topic | Same as default BytesInPerSec but broken down by topic. Lets you identify which topic is driving ingest. | — |
+| `BytesOutPerSec` | Broker + Topic | Same as above, broken down by topic. | — |
+| `MessagesInPerSec` | Broker + Topic | Message rate broken down by topic. | — |
+| `RequestHandlerAvgIdlePercent` | Broker | Percentage of time the request handler thread pool is idle. This pool processes all client requests (produce, fetch, metadata). If idle % drops low, the broker is CPU-saturated and will start queuing requests, causing latency spikes. | Above **0.20 (20%)** |
+| `NetworkProcessorAvgIdlePercent` | Broker | Percentage of time network processor threads are idle. These handle socket connections. Low value = too many concurrent connections or high request rate overwhelming the network layer. | Above **0.30 (30%)** |
+| `ProduceTotalTimeMsMean` | Broker | Mean end-to-end time (ms) for a produce request from receipt to response. Includes queuing + write + replication time. | Track baseline, alert on spikes |
+| `FetchConsumerTotalTimeMsMean` | Broker | Mean time (ms) for a consumer fetch request. | Track baseline, alert on spikes |
+
+#### Tier 3: Enhanced Topic-Level Monitoring (extra cost)
+
+Enable under MSK console → Monitoring → **Enhanced topic-level monitoring**.
+
+Adds the same metrics as Tier 2 but with per-partition granularity. Useful when diagnosing hot partitions (one partition receiving disproportionately more data than others).
+
+| Metric name | Dimension | What it means |
 |---|---|---|
-| `kafka_server_ReplicaManager_UnderReplicatedPartitions` | Partitions where replica is behind leader — data at risk | 0 |
-| `kafka_controller_KafkaController_ActiveControllerCount` | Exactly one broker must be the active controller | 1 |
-| `kafka_server_ReplicaManager_OfflinePartitionsCount` | Partitions with no leader — reads/writes impossible | 0 |
-| `kafka_server_BrokerTopicMetrics_BytesInPerSec` | Inbound throughput | Non-zero when producing |
-| `kafka_server_BrokerTopicMetrics_BytesOutPerSec` | Outbound throughput | Non-zero when consuming |
-| `kafka_server_KafkaRequestHandlerPool_RequestHandlerAvgIdlePercent` | Thread pool saturation | > 0.2 |
+| `BytesInPerSec` | Broker + Topic + Partition | Identifies hot partitions — useful if you see high load but unclear which partition is the cause |
+| `BytesOutPerSec` | Broker + Topic + Partition | Same, for consumer fetch |
 
-#### Producer Health (custom metrics in `cmd/producer`)
+---
 
-| Metric | What it means |
-|---|---|
-| `github_pulse_producer_events_published_total` | Total events successfully published |
-| `github_pulse_producer_publish_errors_total` | Failed publishes — should stay 0 |
-| `github_pulse_producer_github_poll_duration_seconds` | How long GitHub API calls take |
-| `github_pulse_producer_dlq_events_total` | Events routed to DLQ — investigate if non-zero |
+### 6.2 Consumer Lag on MSK — Requires Manual Enablement
 
-#### Consumer Health (custom metrics in `cmd/consumer`)
+Consumer lag is **not available by default on MSK**. You must explicitly enable it:
 
-| Metric | What it means | Why it matters |
+> MSK Console → Your cluster → **Properties** → **Consumer group monitoring** → Enable
+
+Once enabled, MSK exposes two CloudWatch metrics per consumer group per topic partition:
+
+| Metric name | What it means | Healthy value |
 |---|---|---|
-| `github_pulse_consumer_lag` | **The #1 Kafka consumer metric.** Difference between latest offset and last committed offset per partition. | A growing lag means the consumer is falling behind the producer. Could mean: processing too slow, consumer crashed, or rebalancing. |
-| `github_pulse_consumer_events_processed_total` | Total events written to SQLite | Should grow in line with producer's published total |
-| `github_pulse_consumer_processing_errors_total` | Failed SQLite writes | Should be 0 |
-| `github_pulse_consumer_offset_commits_total` | Successful offset commits | Stalled = consumer is stuck |
-| `github_pulse_consumer_rebalances_total` | Consumer group rebalances | Frequent rebalances indicate instability |
+| `OffsetLag` | **The #1 Kafka consumer metric.** The difference between the latest message offset in a partition and the last committed offset by the consumer group. Tells you how far behind the consumer is. A lag of 0 means the consumer is caught up. A continuously growing lag means the consumer is processing slower than the producer is publishing — investigate processing bottlenecks or scale out consumers. | **0 or near-zero**, never growing |
+| `EstimatedTimeLag` | Same as OffsetLag but expressed as estimated time rather than message count. Useful when messages arrive at irregular intervals (as in this POC — bursts every 60s). | Corresponds to roughly one poll interval when caught up |
 
-### 6.2 Grafana Dashboard Panels (pre-provisioned)
+**Dimension keys for consumer lag metrics:**
+- `ConsumerGroup` = `github-pulse`
+- `Topic` = `github.events`
+- `Partition` = `0`, `1`, `2`
 
-The Grafana dashboard (`grafana/dashboards/github-pulse.json`) will include:
+**Why this matters for the POC:** Stop the consumer process, let the producer run for a few poll cycles, then restart the consumer. Watch `OffsetLag` grow in Grafana while the consumer is stopped, then drain back to 0 as it catches up. This is the clearest demonstration of Kafka's decoupled producer/consumer model.
 
-1. **Broker overview** — UnderReplicatedPartitions, ActiveControllerCount, OfflinePartitions (traffic lights)
-2. **Throughput** — BytesInPerSec + BytesOutPerSec over time
-3. **Consumer lag per partition** — time-series, most important panel
-4. **Producer publish rate vs error rate** — side by side
-5. **GitHub API poll duration** — histogram
-6. **Events processed per event type** — breakdown by WatchEvent, ForkEvent, PullRequestEvent, etc.
-7. **DLQ depth** — should always be 0
+---
 
-### 6.3 Stack Ports
+### 6.3 Application Metrics (Prometheus — from our Go services)
+
+These are custom metrics we define and expose. MSK has no visibility into these — they are client-side.
+
+#### Producer (`cmd/producer` → `:2112/metrics`)
+
+| Metric | Type | Labels | What it means |
+|---|---|---|---|
+| `github_pulse_producer_events_published_total` | Counter | repo, group | Total events successfully written to Kafka |
+| `github_pulse_producer_publish_errors_total` | Counter | repo | Failed Kafka writes — should be 0; non-zero means check MSK connectivity or acks config |
+| `github_pulse_producer_github_poll_duration_seconds` | Histogram | repo | How long each GitHub API call takes — spikes indicate GitHub rate limiting |
+| `github_pulse_producer_dlq_events_total` | Counter | repo | Events routed to DLQ after 3 failed retries — investigate if non-zero |
+| `github_pulse_producer_new_events_per_poll` | Histogram | repo, group | How many new events were found per poll cycle — gives a sense of repo activity |
+
+#### Consumer (`cmd/consumer` → `:2113/metrics`)
+
+| Metric | Type | Labels | What it means |
+|---|---|---|---|
+| `github_pulse_consumer_events_processed_total` | Counter | repo, group, event_type | Total events written to SQLite — should track producer's published total |
+| `github_pulse_consumer_processing_errors_total` | Counter | — | SQLite write failures — should be 0 |
+| `github_pulse_consumer_lag` | Gauge | partition | Consumer lag tracked client-side (complements MSK CloudWatch OffsetLag) |
+| `github_pulse_consumer_offset_commits_total` | Counter | partition | Successful manual offset commits — stalled value means consumer is stuck |
+| `github_pulse_consumer_rebalances_total` | Counter | — | Consumer group rebalances — frequent rebalances indicate instability |
+| `github_pulse_consumer_batch_process_duration_seconds` | Histogram | — | Time to process a batch of messages — if this grows, SQLite is the bottleneck |
+
+#### API (`cmd/api` → `:2114/metrics`)
+
+| Metric | Type | Labels | What it means |
+|---|---|---|---|
+| `github_pulse_api_requests_total` | Counter | endpoint, status_code | Total HTTP requests — useful to see if the leaderboard is being served |
+| `github_pulse_api_request_duration_seconds` | Histogram | endpoint | How long leaderboard queries take — if slow, SQLite query needs an index |
+| `github_pulse_api_events_in_store_total` | Gauge | group | Total raw events in SQLite — grows over time as events are consumed |
+
+---
+
+### 6.4 Grafana Setup
+
+Grafana connects to two datasources:
+
+1. **Prometheus** (for app metrics) — `http://prometheus:9090`
+2. **CloudWatch** (for MSK broker metrics) — requires AWS credentials configured via environment variables or IAM role
+
+Pre-provisioned dashboard panels:
+
+| Panel | Source | What to watch |
+|---|---|---|
+| Broker health traffic lights | CloudWatch | `ActiveControllerCount`, `UnderReplicatedPartitions`, `OfflinePartitionsCount` |
+| Broker throughput | CloudWatch | `BytesInPerSec` + `BytesOutPerSec` over time |
+| Broker disk & CPU | CloudWatch | `KafkaDataLogsDiskUsed`, `CpuUser` |
+| **Consumer lag per partition** | CloudWatch | `OffsetLag` — most important panel |
+| Producer publish rate | Prometheus | `github_pulse_producer_events_published_total` rate |
+| Producer errors | Prometheus | `github_pulse_producer_publish_errors_total` |
+| GitHub poll duration | Prometheus | `github_pulse_producer_github_poll_duration_seconds` |
+| Events by type | Prometheus | `github_pulse_consumer_events_processed_total` by event_type |
+| DLQ depth | Prometheus | `github_pulse_producer_dlq_events_total` |
+| Consumer rebalances | Prometheus | `github_pulse_consumer_rebalances_total` |
+
+---
+
+### 6.5 Ports Summary
 
 | Service | Port |
 |---|---|
-| Kafka broker | 9092 |
-| JMX Exporter | 5556 |
-| Prometheus | 9090 |
-| Grafana | 3000 |
+| API + leaderboard | 8080 |
 | Producer metrics | 2112 |
 | Consumer metrics | 2113 |
-| API + API metrics | 8080 / 2114 |
+| API metrics | 2114 |
+| Prometheus | 9090 |
+| Grafana | 3000 |
+| MSK broker | configured in config.yaml |
 
 ---
 
@@ -394,10 +543,13 @@ kafka/
 │   ├── store/          # SQLite read/write
 │   └── metrics/        # shared Prometheus registry helpers
 ├── docker/
-│   ├── jmx-exporter/
-│   │   └── kafka-jmx.yaml   # JMX exporter config
 │   └── grafana/
 │       ├── provisioning/
+│       │   ├── datasources/
+│       │   │   ├── prometheus.yaml
+│       │   │   └── cloudwatch.yaml
+│       │   └── dashboards/
+│       │       └── dashboards.yaml
 │       └── dashboards/
 │           └── github-pulse.json
 ├── config.yaml
@@ -411,27 +563,39 @@ kafka/
 
 ---
 
-## 8. Local Setup Flow
+## 8. Setup Flow
 
 ```bash
-# 1. Start infrastructure
-docker compose up -d zookeeper kafka prometheus grafana
+# 1. Create MSK topics (run once via AWS CLI or MSK console)
+aws kafka list-clusters  # get cluster ARN
+aws kafka get-bootstrap-brokers --cluster-arn <arn>  # get bootstrap servers
 
-# 2. Create topics (once)
-docker compose exec kafka kafka-topics.sh \
-  --create --topic github.events --partitions 3 --replication-factor 1 \
-  --bootstrap-server localhost:9092
+# Create topics using a Kafka client pointed at MSK
+kafka-topics.sh --create --topic github.events \
+  --partitions 3 --replication-factor 3 \
+  --bootstrap-server <msk-bootstrap-servers>
 
-docker compose exec kafka kafka-topics.sh \
-  --create --topic github.events.dlq --partitions 1 --replication-factor 1 \
-  --bootstrap-server localhost:9092
+kafka-topics.sh --create --topic github.events.dlq \
+  --partitions 1 --replication-factor 3 \
+  --bootstrap-server <msk-bootstrap-servers>
 
-# 3. Run services
+# 2. Enable consumer lag monitoring on MSK
+# MSK Console → Cluster → Properties → Consumer group monitoring → Enable
+
+# 3. Configure
+cp config.yaml config.local.yaml
+# Edit config.local.yaml: set kafka.brokers to your MSK bootstrap servers
+# Optionally set github.token for higher API rate limits
+
+# 4. Start app services + observability stack
+docker compose up -d
+
+# 5. Run services
 go run ./cmd/producer
 go run ./cmd/consumer
 go run ./cmd/api
 
-# 4. Open
+# 6. Open
 # Leaderboard:  http://localhost:8080
 # Grafana:      http://localhost:3000  (admin/admin)
 # Prometheus:   http://localhost:9090
@@ -439,29 +603,167 @@ go run ./cmd/api
 
 ---
 
-## 9. MSK Migration (when ready)
+## 9. Delivery Guarantees: At-Most-Once, At-Least-Once, and Exactly-Once
 
-To point at Amazon MSK, change only `config.yaml`:
+Kafka does not have a single "reliability mode" switch. Delivery guarantees emerge from a combination of producer configuration, consumer offset commit strategy, and how your application handles side effects. This section breaks down each guarantee, what can go wrong, and exactly which settings to change.
+
+---
+
+### The Three Guarantees
+
+#### At-Most-Once (fire and forget)
+
+**What it means:** A message is delivered zero or one time. It will never be processed twice, but it can be lost.
+
+**When it happens:**
+- Producer sends a message and does not wait for acknowledgement (`acks: "0"`)
+- Consumer commits the offset **before** processing the message — if the process crashes after committing but before writing to SQLite, the message is gone
+
+**Default in this POC?** No — we use `acks: "all"` and commit after write.
+
+**Producer config for at-most-once:**
 ```yaml
-kafka:
-  brokers: "your-msk-bootstrap-servers:9092"
-  sasl_enabled: true
-  sasl_username: "..."
-  sasl_password: "..."
+producer:
+  acks: "0"       # do not wait for any broker acknowledgement
+  retries: 0      # do not retry on failure
 ```
 
-No code changes required. On MSK, broker metrics come from CloudWatch instead of JMX exporter — a separate optional phase.
+**Consumer config for at-most-once:**
+```go
+// Commit offset immediately after receiving, before processing
+msg := consumer.Poll(100)
+consumer.CommitMessage(msg)   // committed
+processAndWrite(msg)          // if this crashes, message is lost
+```
+
+**When to use:** Metrics, telemetry, or analytics where occasional loss is acceptable and throughput is the priority.
+
+---
+
+#### At-Least-Once (our current design)
+
+**What it means:** A message is delivered one or more times. It will never be lost, but it may be processed more than once.
+
+**When it happens:**
+- Producer uses `acks: "all"` and retries on failure — if a retry succeeds after a transient error, the broker may have already written the first attempt, resulting in a duplicate message in the topic
+- Consumer commits offset **after** processing — if the process crashes after writing to SQLite but before committing the offset, the message will be reprocessed on restart
+
+**Default in this POC?** Yes — this is what we have. The `producer_state` table handles producer-side deduplication (so duplicates don't enter Kafka). The consumer side can produce duplicate SQLite rows on crash/restart.
+
+**Producer config for at-least-once:**
+```yaml
+producer:
+  acks: "all"
+  retries: 3
+  retry_backoff_ms: 100
+```
+
+**Consumer config for at-least-once:**
+```go
+// Process first, commit after — crash between these two = reprocessing
+processAndWrite(msg)          // write to SQLite
+consumer.CommitMessage(msg)   // commit only on success
+```
+
+**How to handle duplicates on the consumer side:** Make your consumer idempotent — processing the same message twice produces the same result as processing it once. In this POC, a `UNIQUE` constraint on `(repo, event_id)` in the events table with `INSERT OR IGNORE` would make the consumer idempotent.
+
+**When to use:** Most production systems. Duplicates are handled by idempotent consumers. This is the Kafka community's recommended default.
+
+---
+
+#### Exactly-Once (EOS — Exactly-Once Semantics)
+
+**What it means:** A message is delivered exactly one time. No loss, no duplicates.
+
+**The hard truth:** True exactly-once is only possible end-to-end if both the producer and consumer participate in Kafka's transaction protocol. It cannot be achieved by configuring one side alone.
+
+**How it works — two pieces:**
+
+**1. Idempotent Producer**
+
+Prevents the broker from writing duplicate messages even if the producer retries. Each producer is assigned a Producer ID (PID) and each message gets a sequence number. The broker deduplicates within a session.
+
+```yaml
+producer:
+  acks: "all"
+  retries: 2147483647       # effectively unlimited retries
+  enable_idempotence: true  # enables PID + sequence number deduplication
+  max_in_flight_requests_per_connection: 5  # must be ≤ 5 with idempotence
+```
+
+This alone gives you **exactly-once within a single producer session**. If the producer process restarts, it gets a new PID — duplicates can still appear across sessions.
+
+**2. Transactional Producer + Consumer**
+
+Wraps produce and consume-then-produce in an atomic transaction. Either the whole thing commits or none of it does. Required if your consumer reads from one topic and writes to another Kafka topic (read-process-write pattern).
+
+```yaml
+producer:
+  enable_idempotence: true
+  transactional_id: "github-pulse-producer-1"  # unique per producer instance
+```
+
+```go
+producer.InitTransactions()
+producer.BeginTransaction()
+producer.Produce(msg)
+producer.SendOffsetsToTransaction(offsets, consumerGroupMetadata)
+producer.CommitTransaction()   // atomic: both the produce and the offset commit land together
+```
+
+**Important limitation:** Kafka transactions only guarantee atomicity **within Kafka** (produce + offset commit). They do not cover external side effects like writing to SQLite. If your consumer writes to an external database inside a Kafka transaction, the database write is not protected.
+
+**For true end-to-end exactly-once with an external database**, you need:
+- Idempotent producer (prevents broker-side duplicates)
+- Consumer that writes to the database with a unique constraint or upsert (prevents application-side duplicates)
+- Manual offset commit after the database write succeeds
+
+This is exactly the architecture in this POC, minus the idempotent producer setting.
+
+**When to use:** Financial systems, billing, inventory — anywhere where duplicate processing has a real business cost. Comes with ~5–10% throughput overhead.
+
+---
+
+### Summary Table
+
+| Guarantee | Can lose messages? | Can duplicate? | Producer config | Consumer commit strategy |
+|---|---|---|---|---|
+| At-most-once | Yes | No | `acks: "0"`, `retries: 0` | Commit before processing |
+| At-least-once | No | Yes | `acks: "all"`, `retries: 3` | Commit after processing |
+| Exactly-once (broker) | No | No | `enable_idempotence: true` | Transactional offset commit |
+| Exactly-once (end-to-end) | No | No | Idempotent producer + transactional | Idempotent consumer (upsert/unique constraint) |
+
+**This POC uses at-least-once.** It is the right default for learning and for most production systems. Exactly-once is available when you need it but adds operational complexity.
+
+---
+
+### What Config to Change in This POC to Experiment
+
+To observe at-most-once:
+1. Set `acks: "0"` and `retries: 0` in `config.yaml`
+2. Introduce artificial failures in the producer — watch events disappear with no error
+
+To observe at-least-once duplicate behavior:
+1. Keep current config
+2. Kill the consumer process mid-batch (Ctrl+C during a poll cycle)
+3. Restart — observe `events_processed_total` counting messages that were already in SQLite
+
+To enable idempotent producer:
+1. Add `enable_idempotence: true` to producer config
+2. Set `retries: 2147483647` and `max_in_flight_requests_per_connection: 5`
+3. Observe that even with artificial retry injection, no duplicate messages appear in Kafka
 
 ---
 
 ## 10. Key Kafka Concepts Demonstrated
 
-| Concept | Where you'll see it |
+| Concept | Where you will see it |
 |---|---|
-| Partitioning by key | All `cnc` events always go to the same partition |
-| Consumer groups | Restart consumer with different `group_id` — it starts from scratch |
-| At-least-once delivery | Kill consumer mid-batch, restart — events reprocessed |
-| Consumer lag | Stop consumer, let producer run — watch lag grow in Grafana |
-| Rebalancing | Start a second consumer instance — watch partitions redistribute |
-| Dead letter queue | Introduce a bad message — watch it route to DLQ |
-| Offset reset | Change `auto_offset_reset` to `earliest` — replay all history |
+| Partitioning by key | All `cnc` events always go to the same partition — verify in Grafana BytesIn per partition |
+| Consumer groups | Restart consumer with a different `group_id` — it starts from the beginning (`auto_offset_reset: earliest`) |
+| At-least-once delivery | Kill consumer mid-batch, restart — same events reprocessed; `events_processed_total` counter increments again |
+| Consumer lag | Stop the consumer, let producer run for a few cycles — watch `OffsetLag` grow in Grafana then drain on restart |
+| Rebalancing | Start a second `cmd/consumer` instance — watch `consumer_rebalances_total` increment and partitions redistribute |
+| Dead letter queue | Corrupt a message payload — watch `dlq_events_total` increment |
+| Offset reset | Change `auto_offset_reset` to `earliest`, use a new `group_id` — replays the full topic history from the start |
+| acks and durability | Change `acks` from `"all"` to `"1"` — observe the trade-off between latency and durability guarantees |
