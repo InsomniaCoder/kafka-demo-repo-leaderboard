@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "github_pulse_producer"
+    static_configs:
+      - targets: ["host.docker.internal:2112"]
+
+  - job_name: "github_pulse_consumer"
+    static_configs:
+      - targets: ["host.docker.internal:2113"]
+
+  - job_name: "github_pulse_api"
+    static_configs:
+      - targets: ["host.docker.internal:2114"]

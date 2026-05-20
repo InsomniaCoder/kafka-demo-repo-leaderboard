@@ -1,0 +1,10 @@
+apiVersion: 1
+datasources:
+  - name: CloudWatch
+    type: cloudwatch
+    jsonData:
+      defaultRegion: us-east-1
+      # Credentials are read from environment variables:
+      # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+      # Or use IAM role if running on EC2/ECS.
+    access: proxy

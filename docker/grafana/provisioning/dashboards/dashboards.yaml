@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: GitHub Pulse
+    folder: GitHub Pulse
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

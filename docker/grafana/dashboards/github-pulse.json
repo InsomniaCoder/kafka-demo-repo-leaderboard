@@ -1,0 +1,158 @@
+{
+  "title": "GitHub Pulse",
+  "uid": "github-pulse",
+  "schemaVersion": 38,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Consumer Lag (all partitions)",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "github_pulse_consumer_lag",
+        "legendFormat": "partition={{partition}}"
+      }]
+    },
+    {
+      "id": 2,
+      "title": "Events Published (rate)",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "rate(github_pulse_producer_events_published_total[5m])",
+        "legendFormat": "{{repo}}"
+      }]
+    },
+    {
+      "id": 3,
+      "title": "Events Processed by Type",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "rate(github_pulse_consumer_events_processed_total[5m])",
+        "legendFormat": "{{event_type}}"
+      }]
+    },
+    {
+      "id": 4,
+      "title": "Producer Errors",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "rate(github_pulse_producer_publish_errors_total[5m])",
+        "legendFormat": "{{repo}}"
+      }]
+    },
+    {
+      "id": 5,
+      "title": "DLQ Events Total",
+      "type": "stat",
+      "gridPos": {"x": 0, "y": 16, "w": 6, "h": 4},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "sum(github_pulse_producer_dlq_events_total)"
+      }]
+    },
+    {
+      "id": 6,
+      "title": "Consumer Rebalances Total",
+      "type": "stat",
+      "gridPos": {"x": 6, "y": 16, "w": 6, "h": 4},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "github_pulse_consumer_rebalances_total"
+      }]
+    },
+    {
+      "id": 7,
+      "title": "Events in Store",
+      "type": "stat",
+      "gridPos": {"x": 12, "y": 16, "w": 6, "h": 4},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "github_pulse_api_events_in_store_total",
+        "legendFormat": "{{group}}"
+      }]
+    },
+    {
+      "id": 8,
+      "title": "GitHub Poll Duration (p95)",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
+      "targets": [{
+        "datasource": "Prometheus",
+        "expr": "histogram_quantile(0.95, rate(github_pulse_producer_github_poll_duration_seconds_bucket[5m]))",
+        "legendFormat": "p95 {{repo}}"
+      }]
+    },
+    {
+      "id": 9,
+      "title": "MSK Consumer Lag (CloudWatch)",
+      "type": "timeseries",
+      "description": "Requires MSK consumer group monitoring enabled. Set ConsumerGroup=github-pulse, Topic=github.events.",
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
+      "targets": [{
+        "datasource": "CloudWatch",
+        "dimensions": {
+          "ConsumerGroup": "github-pulse",
+          "Topic": "github.events"
+        },
+        "expression": "",
+        "matchExact": false,
+        "metricName": "OffsetLag",
+        "namespace": "AWS/Kafka",
+        "period": "60",
+        "refId": "A",
+        "region": "default",
+        "statistics": ["Maximum"]
+      }]
+    },
+    {
+      "id": 10,
+      "title": "MSK Broker Health",
+      "type": "timeseries",
+      "description": "ActiveControllerCount should be 1. UnderReplicatedPartitions and OfflinePartitionsCount should be 0.",
+      "gridPos": {"x": 0, "y": 28, "w": 24, "h": 8},
+      "targets": [
+        {
+          "datasource": "CloudWatch",
+          "dimensions": {},
+          "metricName": "ActiveControllerCount",
+          "namespace": "AWS/Kafka",
+          "period": "60",
+          "refId": "A",
+          "region": "default",
+          "statistics": ["Maximum"],
+          "legendFormat": "ActiveControllerCount"
+        },
+        {
+          "datasource": "CloudWatch",
+          "dimensions": {},
+          "metricName": "UnderReplicatedPartitions",
+          "namespace": "AWS/Kafka",
+          "period": "60",
+          "refId": "B",
+          "region": "default",
+          "statistics": ["Maximum"],
+          "legendFormat": "UnderReplicatedPartitions"
+        },
+        {
+          "datasource": "CloudWatch",
+          "dimensions": {},
+          "metricName": "OfflinePartitionsCount",
+          "namespace": "AWS/Kafka",
+          "period": "60",
+          "refId": "C",
+          "region": "default",
+          "statistics": ["Maximum"],
+          "legendFormat": "OfflinePartitionsCount"
+        }
+      ]
+    }
+  ]
+}
